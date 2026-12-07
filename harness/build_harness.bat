@@ -30,7 +30,7 @@ if exist harness\*.obj del /q harness\*.obj
 for %%F in (vendor\miniz\miniz.c vendor\xz-embedded\xz_dec_stream.c vendor\xz-embedded\xz_dec_lzma2.c vendor\xz-embedded\xz_crc32.c vendor\xz-embedded\xz_crc64.c vendor\bzip2\blocksort.c vendor\bzip2\huffman.c vendor\bzip2\crctable.c vendor\bzip2\randtable.c vendor\bzip2\compress.c vendor\bzip2\decompress.c vendor\bzip2\bzlib.c vendor\lzfse\lzfse_fse.c vendor\lzfse\lzfse_decode.c vendor\lzfse\lzfse_decode_base.c vendor\lzfse\lzvn_decode_base.c) do (
     cl %CFLAGS% /c %%F || goto :fail
 )
-for %%F in (dmg_koly.cpp dmg_mish.cpp dmg_plist.cpp dmg_rsrc.cpp dmg_blockmap.cpp dmg_decoder.cpp udif_source.cpp dmg_verify.cpp encrypted_source.cpp dmg_open.cpp sparse_source.cpp harness\dmgtest.cpp) do (
+for %%F in (dmg_koly.cpp dmg_mish.cpp dmg_plist.cpp dmg_rsrc.cpp dmg_blockmap.cpp dmg_decoder.cpp udif_source.cpp dmg_verify.cpp encrypted_source.cpp dmg_open.cpp sparse_source.cpp asif_source.cpp harness\dmgtest.cpp) do (
     cl %CXXFLAGS% /c %%F || goto :fail
 )
 link /nologo /OUT:harness\dmgtest.exe /MACHINE:X64 harness\*.obj bcrypt.lib || goto :fail

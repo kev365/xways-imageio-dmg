@@ -29,6 +29,7 @@ fuzz-crashes/
 # Development tooling; the corpus generators are tracked
 tools/*
 !tools/make_test_dmg*
+!tools/make_test_asif*
 
 # Python bytecode
 __pycache__/

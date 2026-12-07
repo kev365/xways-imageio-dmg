@@ -2,7 +2,8 @@
 //
 // Shared by the DLL (IIO_Init) and the offline harness so both open images
 // identically: detect the container, unlock encryption through a caller-
-// supplied password provider, then layer UdifSource or RawImageReader on top.
+// supplied password provider, then layer UdifSource, AsifSource or
+// RawImageReader on top.
 #pragma once
 
 #include <functional>
@@ -16,6 +17,8 @@
 #include "udif_source.h"
 
 namespace dmg {
+
+class AsifSource;
 
 enum class OpenStatus {
     Ok,        // `out` is usable
@@ -31,6 +34,10 @@ struct OpenOptions {
     UdifOptions udif;
     PasswordProvider passwordProvider;   // null = encrypted images give up
     int maxAttempts = 3;
+    bool asifFullSurvey = false;         // walk every ASIF table at open (the harness; IIO_Init stays cheap)
+    // Test hook: wraps the container file before anything reads from it, so a
+    // harness can make chosen reads fail. Never set by the plugin.
+    std::function<std::shared_ptr<IByteSource>(std::shared_ptr<IByteSource>)> wrapFile;
 };
 
 struct OpenedImage {
@@ -38,10 +45,11 @@ struct OpenedImage {
     std::shared_ptr<EncryptedSource> plaintext; // set when encrypted
     std::unique_ptr<IImageReader> reader;     // what IIO_Work reads from
     UdifSource* udif = nullptr;               // non-null when the (plain)text is UDIF
+    AsifSource* asif = nullptr;               // non-null when it is an ASIF container
     bool encrypted = false;
     EncHeader enc;
     std::string passwordUsed;                 // UTF-8, for the session cache
-    std::string kind;                         // "udif" | "encrypted-udif" | "encrypted-raw"
+    std::string kind;                         // "udif" | "encrypted-udif" | "encrypted-raw" | "sparseimage" | "asif" | ...
     std::string plaintextKind;                // for encrypted-raw: "GPT", "HFS+", ...
     std::vector<std::string> warnings;
 };

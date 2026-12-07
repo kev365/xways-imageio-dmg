@@ -42,9 +42,14 @@ void ChunkCache::Put(size_t idx, Data data) {
         map_.erase(victim.idx);
         lru_.pop_back();
     }
-    used_ += data->size();
-    lru_.push_front(Node{idx, std::move(data)});
-    map_[idx] = lru_.begin();
+    // Out of memory here must not leave the lock held: the entry is simply not cached.
+    try {
+        const size_t bytes = data->size();
+        lru_.push_front(Node{idx, std::move(data)});
+        try { map_[idx] = lru_.begin(); } catch (...) { lru_.pop_front(); throw; }
+        used_ += bytes;
+    } catch (...) {
+    }
     LeaveCriticalSection(&cs_);
 }
 

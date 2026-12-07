@@ -18,13 +18,15 @@
 // unlocked via a password prompt, the X-Ways Passwords.txt collection, the
 // IMAGEIO_DMG_PASSWORD environment variable, the session cache, or the
 // DPAPI-encrypted per-user store next to the DLL (ImageIO_DMG-passwords.cfg).
-// Also: segmented images (name.dmg + name.NNN.dmgpart), .sparseimage files and
-// .sparsebundle directories (add the bundle's Info.plist as the image).
+// Also: segmented images (name.dmg + name.NNN.dmgpart), .sparseimage files,
+// .sparsebundle directories (add the bundle's Info.plist as the image), and
+// ASIF images (.asif, the sparse format macOS 26 introduced; "shdw" header).
 // Declined with a message: cdsaencr v1, certificate-only encryption.
 //
 // References: docs in the xways-xtension-builder-skill KB
 // (xways-image-io-api.md), the official Image_IO_API.html + IIO.zip Delphi
-// demo, QEMU block/dmg.c (MIT) for the UDIF reading model.
+// demo, QEMU block/dmg.c (MIT) for the UDIF reading model, and the CC0
+// community specification github.com/huven/asif-format for ASIF.
 
 #include <windows.h>
 #include <wincrypt.h>
@@ -38,6 +40,7 @@
 #include <string>
 #include <vector>
 
+#include "asif_source.h"
 #include "byte_source.h"
 #include "dmg_decoder.h"
 #include "dmg_open.h"
@@ -54,7 +57,7 @@
 // ---------------------------------------------------------------------------
 
 static const char*  NAME    = "ImageIO_DMG";
-static const char*  VERSION = "0.1.2-beta";
+static const char*  VERSION = "0.2.0-beta";
 
 // VERBOSE keeps the per-image decisions (claim / decline / give-up, partition
 // list, close-out statistics) in ImageIO_DMG-log.tsv; it is cheap and stays on
@@ -206,8 +209,12 @@ static std::string EscapeForTsv(const std::string& s) {
 }
 
 static void Log(const char* callback, LONG seq, const std::string& msg) {
+    // The row and the path are built before the lock is taken: nothing between
+    // Enter and Leave allocates, so nothing there can throw with the lock held.
+    const std::wstring path = GetLogPath();
+    const std::string row = IsoTimestampLocal() + "\t" + std::to_string(GetCurrentThreadId()) + "\t" +
+                            callback + "\t" + std::to_string(seq) + "\t" + EscapeForTsv(msg) + "\n";
     EnterCriticalSection(&g_logLock);
-    std::wstring path = GetLogPath();
     HANDLE h = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
                            nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h != INVALID_HANDLE_VALUE) {
@@ -218,8 +225,6 @@ static void Log(const char* callback, LONG seq, const std::string& msg) {
             const char* header = "\xEF\xBB\xBFts\ttid\tcallback\tseq\tmessage\n";
             WriteFile(h, header, static_cast<DWORD>(strlen(header)), &wrote, nullptr);
         }
-        std::string row = IsoTimestampLocal() + "\t" + std::to_string(GetCurrentThreadId()) + "\t" +
-                          callback + "\t" + std::to_string(seq) + "\t" + EscapeForTsv(msg) + "\n";
         WriteFile(h, row.data(), static_cast<DWORD>(row.size()), &wrote, nullptr);
         CloseHandle(h);
     }
@@ -259,15 +264,22 @@ struct DmgImage {
     uint64_t minOfs = ~0ull, maxEnd = 0;
     uint64_t maxReq = 0, minReq = ~0ull;
     LONG unalignedCalls = 0;
+    uint32_t sectorSize = dmg::kSectorSize;    // as presented to X-Ways (an ASIF image carries its own)
     ULONGLONG t0 = 0;
     volatile LONG substitutionsNotified = 0;   // Messages-window notices sent for this image
+    volatile LONG memoryNotified = 0;          // the one notice about reads failed for lack of memory was sent
+    // IIO_Work runs on many threads and several can hit unreadable ranges at
+    // once: reportLock serializes the report file (its path included).
+    CRITICAL_SECTION reportLock;
     std::wstring reportPath;                   // ImageIO_DMG-reports\<image>.txt, created on first substitution
 
-    DmgImage() { InitializeCriticalSection(&tidLock); t0 = GetTickCount64(); }
-    ~DmgImage() { DeleteCriticalSection(&tidLock); }
+    DmgImage() { InitializeCriticalSection(&tidLock); InitializeCriticalSection(&reportLock); t0 = GetTickCount64(); }
+    ~DmgImage() { DeleteCriticalSection(&reportLock); DeleteCriticalSection(&tidLock); }
     void NoteThread(DWORD tid) {
+        // Statistics only. The insert allocates on a thread's first call; if
+        // that fails the lock must not stay held, or every reader would block.
         EnterCriticalSection(&tidLock);
-        tids.insert(tid);
+        try { tids.insert(tid); } catch (...) {}
         LeaveCriticalSection(&tidLock);
     }
 };
@@ -321,13 +333,19 @@ static bool NameContains(const std::string& hay, const char* needle) {
 }
 
 // For containers without a blkx partition list (sparse images, bundles,
-// encrypted read-write images): sniff the first sectors for a partition
-// scheme or a file-system signature to pick IIO_INIT_DISK / _VOLUME.
+// encrypted read-write images, ASIF): sniff the first sectors for a partition
+// scheme or a file-system signature to pick IIO_INIT_DISK / _VOLUME. The GPT
+// header sits in LBA 1, so its offset follows the sector size.
 static std::string SniffLayout(dmg::IImageReader& r) {
     uint8_t head[1536] = {};
     std::string err;
     const uint64_t n = std::min<uint64_t>(sizeof(head), r.Size());
     if (n < 512 || r.Read(0, head, n, false, nullptr, &err) != n) return "";
+    const uint32_t ss = r.SectorSize();
+    if (ss != 512 && r.Size() >= static_cast<uint64_t>(ss) + 8) {
+        uint8_t lba1[8] = {};
+        if (r.Read(ss, lba1, 8, false, nullptr, &err) == 8 && memcmp(lba1, "EFI PART", 8) == 0) return "GPT";
+    }
     if (n >= 1024 && memcmp(head + 512, "EFI PART", 8) == 0) return "GPT";
     if (memcmp(head, "ER", 2) == 0 && head[2] == 0x02 && head[3] == 0x00) return "Apple partition map";
     if (n >= 1536 && (memcmp(head + 1024, "H+", 2) == 0 || memcmp(head + 1024, "HX", 2) == 0)) return "HFS+";
@@ -531,9 +549,12 @@ static std::wstring ReportPathFor(const std::wstring& imagePath) {
     return dir + L"\\" + name + L".substitutions.txt";
 }
 
-static void AppendReport(const std::wstring& path, const std::string& line, bool header) {
-    HANDLE h = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return;
+// True when the line reached the file.
+static bool AppendReport(const std::wstring& path, const std::string& line, bool header) {
+    // Shared for writing as well: the same image can be open in a second
+    // evidence object, and a refused open would lose the line.
+    HANDLE h = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
     LARGE_INTEGER size{};
     GetFileSizeEx(h, &size);
     std::string text;
@@ -545,28 +566,55 @@ static void AppendReport(const std::wstring& path, const std::string& line, bool
     }
     text += line + "\n";
     DWORD w = 0;
-    WriteFile(h, text.data(), static_cast<DWORD>(text.size()), &w, nullptr);
+    const bool ok = WriteFile(h, text.data(), static_cast<DWORD>(text.size()), &w, nullptr) && w == text.size();
     CloseHandle(h);
+    return ok;
 }
 
 static void OnSubstitution(DmgImage* img, const dmg::Substitution& sb) {
+    const std::string name = dmg::Utf16ToUtf8(FileNameOf(img->path).c_str());
+    const char* typeName = sb.typeName ? sb.typeName : dmg::ChunkTypeName(sb.type);
     const uint64_t first = sb.sector, last = sb.sector + sb.count - 1;
     const std::string range = dmg::Format("%llu..%llu", (unsigned long long)first, (unsigned long long)last);
-    if (img->reportPath.empty()) {
-        img->reportPath = ReportPathFor(img->path);
-        AppendReport(img->reportPath, dmg::Format("# image: %s", dmg::Utf16ToUtf8(img->path.c_str()).c_str()), true);
+    // Ranges are always counted in 512-byte sectors; say so when X-Ways shows this image with another sector size.
+    const char* unit = img->sectorSize == dmg::kSectorSize ? "" : " in 512-byte units";
+
+    // Everything that allocates is built before the lock is taken, and the
+    // locked part cannot leave it held: an exception there would otherwise be
+    // swallowed by the export's guard with every other reader thread blocked.
+    const std::string imageLine = dmg::Format("# image: %s", dmg::Utf16ToUtf8(img->path.c_str()).c_str());
+    const std::string line = sb.notice ? "# " + IsoTimestampLocal() + " " + sb.reason
+                                       : IsoTimestampLocal() + "\t" + range + "\t" + typeName + "\t" + sb.reason;
+    std::wstring reportPath;
+    EnterCriticalSection(&img->reportLock);
+    try {
+        if (img->reportPath.empty()) {
+            img->reportPath = ReportPathFor(img->path);
+            AppendReport(img->reportPath, imageLine, true);
+        }
+        reportPath = img->reportPath;
+        AppendReport(reportPath, line, false);
+    } catch (...) {
     }
-    AppendReport(img->reportPath, IsoTimestampLocal() + "\t" + range + "\t" + dmg::ChunkTypeName(sb.type) + "\t" + sb.reason, false);
+    LeaveCriticalSection(&img->reportLock);
+
+    if (sb.notice) {
+        // The reader has something to say about the reporting itself.
+        Notify("IIO_Work", 0, dmg::Format("WARNING %s: %s. Report: %s", name.c_str(), sb.reason.c_str(), dmg::Utf16ToUtf8(reportPath.c_str()).c_str()));
+        return;
+    }
     const LONG n = InterlockedIncrement(&img->substitutionsNotified);
-    const std::string name = dmg::Utf16ToUtf8(FileNameOf(img->path).c_str());
     if (n == 1) {
-        Notify("IIO_Work", 0, dmg::Format("WARNING %s: sectors %s (%llu sectors, %s chunk) could not be %s and are presented as ZEROS. The image file was not modified. Report: %s",
-                                          name.c_str(), range.c_str(), (unsigned long long)sb.count, dmg::ChunkTypeName(sb.type),
-                                          sb.ioError ? "read from the container" : "decoded", dmg::Utf16ToUtf8(img->reportPath.c_str()).c_str()));
-    } else if ((n % 50) == 0) {
-        Notify("IIO_Work", 0, dmg::Format("WARNING %s: %ld chunks substituted with zeros so far (latest: sectors %s)", name.c_str(), n, range.c_str()));
+        Notify("IIO_Work", 0, dmg::Format("WARNING %s: sectors %s%s (%llu sectors, %s chunk) could not be %s and are presented as ZEROS (%s). The image file was not modified. Report: %s",
+                                          name.c_str(), range.c_str(), unit, (unsigned long long)sb.count, typeName,
+                                          sb.ioError ? "read from the container" : "decoded", sb.reason.c_str(),
+                                          dmg::Utf16ToUtf8(reportPath.c_str()).c_str()));
+    } else if ((n % 50) == 0 && (n <= 1000 || (n % 1000) == 0)) {
+        // Every range is in the report file and the log; the Messages window
+        // gets a pulse: every 50th up to a thousand, every thousandth after.
+        Notify("IIO_Work", 0, dmg::Format("WARNING %s: %ld ranges substituted with zeros so far (latest: sectors %s%s)", name.c_str(), n, range.c_str(), unit));
     } else {
-        Log("IIO_Work", 0, dmg::Format("substitution #%ld sectors %s %s: %s", n, range.c_str(), dmg::ChunkTypeName(sb.type), sb.reason.c_str()));
+        Log("IIO_Work", 0, dmg::Format("substitution #%ld sectors %s%s %s: %s", n, range.c_str(), unit, typeName, sb.reason.c_str()));
     }
 }
 
@@ -596,9 +644,10 @@ static PVOID InitImpl(HANDLE hMainWnd, LPWSTR lpFilePath, PVOID pHeaderBuf,
     if (g_faultAv == 1) RaiseTestFault();
 
     const std::string ext = ExtensionOf(lpFilePath);
-    const bool isDmgExt = (ext == "dmg" || ext == "dmgpart" || ext == "udif" || ext == "sparseimage");
+    const bool isDmgExt = (ext == "dmg" || ext == "dmgpart" || ext == "udif" || ext == "sparseimage" || ext == "asif");
     const uint8_t* hdr = static_cast<const uint8_t*>(pHeaderBuf);
-    const bool encryptedHeader = dmg::IsEncryptedV2Header(hdr, nHeaderBufSize) || dmg::IsSparseImageHeader(hdr, nHeaderBufSize);
+    const bool encryptedHeader = dmg::IsEncryptedV2Header(hdr, nHeaderBufSize) || dmg::IsSparseImageHeader(hdr, nHeaderBufSize) ||
+                                 dmg::IsAsifHeader(hdr, nHeaderBufSize);
     if (!isDmgExt && !encryptedHeader && IsKnownOtherFormat(ext)) {
         LogVerbose("IIO_Init", seq, "decline (extension ." + ext + ") " + dmg::Utf16ToUtf8(lpFilePath));
         return nullptr;
@@ -653,7 +702,9 @@ static PVOID InitImpl(HANDLE hMainWnd, LPWSTR lpFilePath, PVOID pHeaderBuf,
     // --- Describe + flag ---------------------------------------------------
     DWORD flags = IIO_INIT_READ | IIO_INIT_THREADSAFE | IIO_INIT_UNALIGNED_OK;
     std::string descr = dmg::Format("Apple disk image (%s %s); ", NAME, VERSION);
-    uint64_t sectors = oi.reader->Size() / dmg::kSectorSize;
+    const uint32_t sectorSize = oi.reader->SectorSize();
+    img->sectorSize = sectorSize;
+    uint64_t sectors = oi.reader->Size() / sectorSize;
 
     if (oi.udif) {
         const dmg::BlockMap& bm = oi.udif->Map();
@@ -700,33 +751,58 @@ static PVOID InitImpl(HANDLE hMainWnd, LPWSTR lpFilePath, PVOID pHeaderBuf,
                              k.version, bm.partitions.size(), parts.c_str(), comp.c_str(), oi.udif->Source().c_str());
     } else {
         // No blkx partition list (sparse image / bundle / encrypted read-write
-        // image): the bytes are the disk itself — sniff the layout.
+        // image / ASIF): the bytes are the disk itself — sniff the layout.
         const std::string layout = SniffLayout(*oi.reader);
         if (layout == "GPT" || layout == "MBR" || layout == "Apple partition map") flags |= IIO_INIT_DISK;
         else if (layout == "HFS+" || layout == "APFS") flags |= IIO_INIT_VOLUME;
         descr += oi.kind + " (" + oi.plaintextKind + (layout.empty() ? "" : "; " + layout) + ")";
+        // An ASIF mapping that points past the end of the file, sits in a state
+        // the specification does not define, or whose live directory cannot
+        // be established, cannot be vouched for in full.
+        if (oi.asif && oi.asif->Damaged()) flags |= IIO_INIT_ERROR_SEVERE;
     }
     if (oi.kind == "udif-segmented") descr += " [" + oi.plaintextKind + "]";
     if (oi.encrypted) descr += "; " + dmg::EncSummary(oi.enc);
     if (oi.udif && oi.udif->Map().hadOverlap)
         descr += "; VIRTUAL REPAIR: overlapping chunks in the block map were dropped and read as zeros (file not modified)";
-    descr += dmg::Format("; %llu MiB", (unsigned long long)((sectors * dmg::kSectorSize) >> 20));
+    descr += dmg::Format("; %llu MiB", (unsigned long long)((sectors * sectorSize) >> 20));
     if (!oi.warnings.empty()) descr += dmg::Format("; %zu warning(s), see log", oi.warnings.size());
 
     pImgInfo->nSize = sizeof(ImageInfo);
     pImgInfo->nSectorCount = static_cast<INT64>(sectors);
-    pImgInfo->nSectorSize = dmg::kSectorSize;
+    pImgInfo->nSectorSize = sectorSize;
     pImgInfo->nFlags = flags;
     img->descr = AllocDescr(descr);
     pImgInfo->lpTextualDescr = img->descr;
 
-    Log("IIO_Init", seq, dmg::Format("CLAIM kind=%s sectors=%llu flags=0x%04X open_ms=%llu preset_nSize=%lu hdrbuf=%lu | %s | %s",
-                                     oi.kind.c_str(), (unsigned long long)sectors, flags, openMs, (unsigned long)pImgInfo->nSize,
+    Log("IIO_Init", seq, dmg::Format("CLAIM kind=%s sectors=%llu sector_size=%u flags=0x%04X open_ms=%llu preset_nSize=%lu hdrbuf=%lu | %s | %s",
+                                     oi.kind.c_str(), (unsigned long long)sectors, sectorSize, flags, openMs, (unsigned long)pImgInfo->nSize,
                                      (unsigned long)nHeaderBufSize, descr.c_str(), dmg::Utf16ToUtf8(lpFilePath).c_str()));
     for (const auto& w : oi.warnings) Log("IIO_Init", seq, "warning: " + w);
     Notify("IIO_Init", seq, dmg::Format("opened %s (%s, %llu MiB%s)", dmg::Utf16ToUtf8(FileNameOf(img->path).c_str()).c_str(),
-                                        oi.kind.c_str(), (unsigned long long)((sectors * dmg::kSectorSize) >> 20),
+                                        oi.kind.c_str(), (unsigned long long)((sectors * sectorSize) >> 20),
                                         oi.warnings.empty() ? "" : dmg::Format(", %zu warning(s)", oi.warnings.size()).c_str()));
+    // A damaged ASIF mapping is known at open: say so where the examiner looks,
+    // before any read turns it into a substitution notice.
+    if (oi.asif && oi.asif->Damaged()) {
+        const std::string name = dmg::Utf16ToUtf8(FileNameOf(img->path).c_str());
+        for (const auto& w : oi.warnings) Notify("IIO_Init", seq, "WARNING " + name + ": " + w);
+    }
+    if (VERBOSE && oi.asif) {
+        const dmg::AsifInfo& ai = oi.asif->Info();
+        const dmg::AsifSurvey& sv = oi.asif->Survey();
+        Log("IIO_Init", seq, dmg::Format("asif version=%u block=%u chunk=%u sectors=%llu max_sectors=%llu dir=%d seq=%llu/%llu tables=%llu/%llu examined=%llu "
+                                         "full=%llu partial=%llu unmapped=%llu never=%llu unsupported=%llu beyond_eof=%llu unreadable_tables=%llu "
+                                         "phys_chunks=%llu referenced=%llu multi_ref=%llu beyond_size=%llu stable_uuid=%s",
+                                         ai.version, ai.blockSize, ai.chunkSize, (unsigned long long)ai.sectorCount, (unsigned long long)ai.maxSectorCount,
+                                         ai.activeDir, (unsigned long long)ai.dirSequence[0], (unsigned long long)ai.dirSequence[1],
+                                         (unsigned long long)sv.tablesPresent, (unsigned long long)ai.tableCount, (unsigned long long)sv.tablesExamined,
+                                         (unsigned long long)sv.full, (unsigned long long)sv.partial, (unsigned long long)sv.unmapped,
+                                         (unsigned long long)sv.neverWritten, (unsigned long long)sv.unsupported, (unsigned long long)sv.beyondEof,
+                                         (unsigned long long)sv.unreadableTables, (unsigned long long)sv.physicalChunks, (unsigned long long)sv.referenced,
+                                         (unsigned long long)sv.multiplyReferenced, (unsigned long long)sv.mappedBeyondSize,
+                                         ai.stableUuid.empty() ? "(none)" : ai.stableUuid.c_str()));
+    }
     if (VERBOSE && oi.udif) {
         const dmg::BlockMap& bm = oi.udif->Map();
         for (size_t i = 0; i < bm.partitions.size(); ++i) {
@@ -803,7 +879,7 @@ static INT64 WorkImpl(DmgImage* img, INT64 nOfs, INT64 nSize, PVOID lpBuffer, PB
     if (ofs + len > img->maxEnd) img->maxEnd = ofs + len;
     if (len > img->maxReq) img->maxReq = len;
     if (len < img->minReq) img->minReq = len;
-    if ((ofs % dmg::kSectorSize) || (len % dmg::kSectorSize)) InterlockedIncrement(&img->unalignedCalls);
+    if ((ofs % img->sectorSize) || (len % img->sectorSize)) InterlockedIncrement(&img->unalignedCalls);
 
     bool sparse = false;
     std::string err;
@@ -827,7 +903,25 @@ static INT64 WorkImpl(DmgImage* img, INT64 nOfs, INT64 nSize, PVOID lpBuffer, PB
     }
     if (!err.empty()) {
         InterlockedIncrement(&img->workErrors);
-        Log("IIO_Work", seq, dmg::Format("ERROR ofs=%llu size=%llu got=%llu: %s", (unsigned long long)ofs, (unsigned long long)len, (unsigned long long)got, err.c_str()));
+        // The read itself is decided; nothing below may change what X-Ways gets,
+        // least of all by throwing when memory is the problem being reported.
+        try {
+            Log("IIO_Work", seq, dmg::Format("ERROR ofs=%llu size=%llu got=%llu: %s", (unsigned long long)ofs, (unsigned long long)len, (unsigned long long)got, err.c_str()));
+        } catch (...) {
+        }
+        // A read failed for lack of memory is not answered with zeros: it is
+        // returned short and X-Ways asks again. Say so once per image - and
+        // only count it as said once it has been.
+        const dmg::UdifStats* st = img->img.reader->Stats();
+        if (st && st->memoryFailures > 0 && InterlockedCompareExchange(&img->memoryNotified, 1, 0) == 0) {
+            try {
+                Notify("IIO_Work", seq, dmg::Format("WARNING %s: a read could not be served because memory ran out. It was failed, not answered with zeros, so that X-Ways asks again; "
+                                                    "if it keeps failing, X-Ways gives up on that read without a message of its own. The close-out summary counts such reads.",
+                                                    dmg::Utf16ToUtf8(FileNameOf(img->path).c_str()).c_str()));
+            } catch (...) {
+                InterlockedExchange(&img->memoryNotified, 0);      // not said: the next such read tries again
+            }
+        }
     }
     if (TRACE_WORK) {
         if (call <= kTraceFullCalls) {
@@ -883,9 +977,52 @@ static DWORD DoneImpl(PVOID lpImage, LPWSTR lpTextualDescr) {
     }
     if (g_faultAv == 3) RaiseTestFault();
     if (img->img.reader) {
+        // A report that could not be delivered for lack of memory left its range
+        // recorded but unnamed. Name everything that was recorded, now that the
+        // image is being closed and memory may be there again.
+        // What the summary below may say about that list: 0 = it could not be
+        // written, 1 = all recorded ranges, 2 = the first 100,000 of them.
+        int closeList = 0;
+        if (const dmg::UdifStats* stl = img->img.reader->Stats(); img->img.asif && stl && stl->lostReports > 0) {
+            try {
+                bool more = false;
+                const auto ranges = img->img.asif->PinnedRanges(100000, &more);
+                std::string text = dmg::Format("# %s at close: %lld report(s) could not be written when they were made because memory ran out.\n"
+                                               "# Every range that was recorded as zero-filled, merged (512-byte sectors, first..last)%s:\n",
+                                               IsoTimestampLocal().c_str(), stl->lostReports, more ? "; the first 100,000" : "");
+                for (const auto& r : ranges) text += dmg::Format("#   %llu..%llu\n", (unsigned long long)r.first, (unsigned long long)r.second);
+                if (!text.empty() && text.back() == '\n') text.pop_back();
+                bool written = false;
+                EnterCriticalSection(&img->reportLock);
+                try {
+                    if (img->reportPath.empty()) img->reportPath = ReportPathFor(img->path);
+                    written = AppendReport(img->reportPath, text, false);
+                } catch (...) {
+                }
+                LeaveCriticalSection(&img->reportLock);
+                if (written) closeList = more ? 2 : 1;
+            } catch (...) {
+            }
+        }
+        if (const dmg::UdifStats* stm = img->img.reader->Stats(); stm && stm->memoryFailures > 0) {
+            Notify("IIO_Done", seq, dmg::Format("NOTE %s: %lld read(s) were failed, not answered with zeros, because memory ran out. X-Ways asks again after a failed read; "
+                                                "one that kept failing is missing from what X-Ways processed, and X-Ways reports nothing about it.",
+                                                dmg::Utf16ToUtf8(FileNameOf(img->path).c_str()).c_str(), stm->memoryFailures));
+        }
         if (const dmg::UdifStats* st0 = img->img.reader->Stats(); st0 && st0->substitutedChunks > 0) {
-            Notify("IIO_Done", seq, dmg::Format("SUMMARY %s: %lld chunk(s) / %lld sectors could not be decoded and were presented as zeros; the image file was not modified. Report: %s",
-                                                dmg::Utf16ToUtf8(FileNameOf(img->path).c_str()).c_str(), st0->substitutedChunks, st0->substitutedSectors,
+            // An ASIF reader counts exact ranges; a UDIF reader counts chunks.
+            std::string extra;
+            if (st0->unlistedRanges > 0)
+                extra += dmg::Format(" %lld of these ranges are counted here but not listed one by one (too many).", st0->unlistedRanges);
+            if (st0->lostReports > 0)
+                extra += dmg::Format(" %lld report(s) could not be written when they were made because memory ran out; %s.", st0->lostReports,
+                                     closeList == 1 ? "the report file now lists every recorded range"
+                                     : closeList == 2 ? "the report file now lists the first 100,000 recorded ranges"
+                                     : "the list of recorded ranges could not be written at close either, so the report file is incomplete");
+            Notify("IIO_Done", seq, dmg::Format("SUMMARY %s: %lld %s / %lld 512-byte sectors could not be %s and were presented as zeros; the image file was not modified.%s Report: %s",
+                                                dmg::Utf16ToUtf8(FileNameOf(img->path).c_str()).c_str(), st0->substitutedChunks,
+                                                img->img.asif ? "range(s)" : "chunk(s)", st0->substitutedSectors,
+                                                img->img.asif ? "read" : "decoded", extra.c_str(),
                                                 dmg::Utf16ToUtf8(img->reportPath.c_str()).c_str()));
         }
         const dmg::UdifStats* st = img->img.reader->Stats();

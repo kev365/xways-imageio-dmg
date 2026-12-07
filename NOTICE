@@ -18,7 +18,9 @@ contributors) for the UDIF random-access model and the resource-fork block
 map walk; "DeMystifyinG the DMG file format" (newosxbook.com) for the koly /
 mish layouts; the libyal `libmodi` format documentation for the sparse-image
 and sparse-bundle layouts; nlitsme/encrypteddmg (MIT) for the encrypted-image
-header layout.
+header layout; the community ASIF specification at
+https://github.com/huven/asif-format (CC0-1.0) for the Apple Sparse Image
+Format layout, which the ASIF reader and tools/make_test_asif.py implement.
 
 Test images referenced in the docs are public or self-generated; no evidence
 data is included in this repository.

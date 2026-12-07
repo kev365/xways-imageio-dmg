@@ -108,6 +108,7 @@ cl %CXXFLAGS% /c encrypted_source.cpp || goto :fail
 cl %CXXFLAGS% /c password_dialog.cpp  || goto :fail
 cl %CXXFLAGS% /c dmg_open.cpp         || goto :fail
 cl %CXXFLAGS% /c sparse_source.cpp    || goto :fail
+cl %CXXFLAGS% /c asif_source.cpp      || goto :fail
 cl %CXXFLAGS% /c %SRC%.cpp          || goto :fail
 
 link %LDFLAGS% *.obj %SRC%.res %LIBS% || goto :fail

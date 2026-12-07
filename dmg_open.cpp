@@ -1,4 +1,5 @@
 #include "dmg_open.h"
+#include "asif_source.h"
 #include "dmg_koly.h"
 #include "dmg_util.h"
 #include "sparse_source.h"
@@ -103,6 +104,7 @@ OpenStatus OpenDmg(const wchar_t* path, const OpenOptions& opts, OpenedImage& ou
 
     out.file = RawFileSource::Open(path, err);
     if (!out.file) { message = "open failed: " + err; return OpenStatus::NotDmg; }
+    if (opts.wrapFile) out.file = opts.wrapFile(out.file);
     const uint64_t size = out.file->Size();
     if (size < kKolySize) { message = "file smaller than a koly trailer"; return OpenStatus::NotDmg; }
 
@@ -118,8 +120,11 @@ OpenStatus OpenDmg(const wchar_t* path, const OpenOptions& opts, OpenedImage& ou
     } else {
         uint8_t tail[kKolySize];
         if (!out.file->ReadAt(size - kKolySize, tail, kKolySize)) { message = "cannot read trailer"; return OpenStatus::NotDmg; }
-        if (IsEncryptedV1Trailer(tail + kKolySize - 8)) { message = "encrypted DMG (cdsaencr v1) is not supported"; return OpenStatus::GiveUp; }
-        if (!IsSparseImageHeader(head, 8) && std::memcmp(tail, "koly", 4) != 0) {
+        // A sparse image or an ASIF container ends in whatever its last chunk
+        // holds - disk content - so the tail says nothing about those.
+        const bool ownHeader = IsSparseImageHeader(head, 8) || IsAsifHeader(head, 8);
+        if (!ownHeader && IsEncryptedV1Trailer(tail + kKolySize - 8)) { message = "encrypted DMG (cdsaencr v1) is not supported"; return OpenStatus::GiveUp; }
+        if (!ownHeader && std::memcmp(tail, "koly", 4) != 0) {
             // No trailer. Two very different situations share this shape:
             //  - a read-write / raw image named .dmg (UDRW, or a bare volume):
             //    decline silently, X-Ways opens those natively as raw images;
@@ -151,6 +156,34 @@ OpenStatus OpenDmg(const wchar_t* path, const OpenOptions& opts, OpenedImage& ou
         out.kind = out.encrypted ? "encrypted-sparseimage" : "sparseimage";
         out.plaintextKind = Format("v%u, %u sectors/band, %llu of %llu bands allocated", s->Info().version, s->Info().sectorsPerBand,
                                    (unsigned long long)s->Info().allocatedBands, (unsigned long long)s->Info().totalBands);
+        return OpenStatus::Ok;
+    }
+
+    // --- ASIF: the sparse format macOS 26 introduced --------------------------------
+    if (IsAsifHeader(head, 8)) {
+        auto a = AsifSource::Open(payload, opts.udif, err, out.warnings, opts.asifFullSurvey);
+        if (!a) { message = "ASIF image: " + err; return OpenStatus::GiveUp; }
+        if (out.encrypted) out.warnings.push_back("an ASIF container inside an encrypted image has not been seen before; treat the result with care and please report it");
+        const AsifInfo& ai = a->Info();
+        const AsifSurvey& sv = a->Survey();
+        const std::string chunk = (ai.chunkSize % (1u << 20)) == 0 ? Format("%u MiB", ai.chunkSize >> 20)
+                                : (ai.chunkSize % 1024) == 0       ? Format("%u KiB", ai.chunkSize >> 10)
+                                                                   : Format("%u-byte", ai.chunkSize);
+        out.plaintextKind = Format("v%u, %u-byte blocks, %s chunks; chunks%s: %llu fully written, %llu partly written, %llu unmapped, %llu never written",
+                                   ai.version, ai.blockSize, chunk.c_str(), sv.complete ? "" : " (partial count)",
+                                   (unsigned long long)sv.full, (unsigned long long)sv.partial, (unsigned long long)sv.unmapped, (unsigned long long)sv.neverWritten);
+        if (sv.AnyProblem())
+            out.plaintextKind += Format("; INCOMPLETE: at least %llu chunk(s) and %llu table(s) cannot be read in full and are presented as zeros where they cannot",
+                                        (unsigned long long)sv.ProblemChunks(), (unsigned long long)sv.unreadableTables);
+        if (ai.directoryDoubt)
+            out.plaintextKind += "; CAUTION: the live directory could not be established, the disk may be shown in an older state";
+        if (sv.complete && sv.referencesCounted && sv.Unreferenced())
+            out.plaintextKind += Format("; %llu chunk(s) of the container are not referenced by the live mapping and are not part of the disk",
+                                        (unsigned long long)sv.Unreferenced());
+        if (!ai.stableUuid.empty()) out.plaintextKind += "; stable uuid " + ai.stableUuid;
+        out.asif = a.get();
+        out.reader = std::move(a);
+        out.kind = out.encrypted ? "encrypted-asif" : "asif";
         return OpenStatus::Ok;
     }
 

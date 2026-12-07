@@ -35,8 +35,12 @@ struct Substitution {
     uint64_t sector = 0;       // first sector of the chunk
     uint64_t count = 0;        // sectors substituted
     uint32_t type = 0;         // ChunkType
+    const char* typeName = nullptr;   // set by non-UDIF readers (e.g. "ASIF"); else ChunkTypeName(type)
     std::string reason;        // decoder / read error text
     bool     ioError = false;  // true = the container itself could not be read
+    // A statement about the reporting itself (for example "too many ranges to
+    // list one by one"): `reason` holds the text, the range fields are unset.
+    bool     notice = false;
 };
 
 struct UdifOptions {
@@ -54,8 +58,11 @@ struct UdifStats {
     volatile LONG64 directDecodes = 0;
     volatile LONG64 sparseAnswers = 0;
     volatile LONG64 decodeErrors = 0;
-    volatile LONG64 substitutedChunks = 0;    // distinct chunks served as zeros
+    volatile LONG64 substitutedChunks = 0;    // distinct chunks (ASIF: distinct ranges) served as zeros
     volatile LONG64 substitutedSectors = 0;
+    volatile LONG64 unlistedRanges = 0;       // ASIF: of those, ranges recorded but not itemized (too many lines)
+    volatile LONG64 lostReports = 0;          // ASIF: ranges recorded but not delivered to the callback when made (out of memory)
+    volatile LONG64 memoryFailures = 0;       // ASIF: reads failed, not zero-filled, because memory ran out
 };
 
 class ChunkCache {

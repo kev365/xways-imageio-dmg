@@ -3,6 +3,8 @@
 //   UdifSource      : compressed UDIF (plain or decrypted) — chunk map + cache
 //   RawImageReader  : a bare disk/volume, e.g. the plaintext of an encrypted
 //                     read-write image (no koly trailer, nothing to decode)
+//   AsifSource      : Apple Sparse Image Format (macOS 26) - directory /
+//                     table / bitmap mapping, no compression
 #pragma once
 
 #include <windows.h>
@@ -20,6 +22,9 @@ struct UdifStats;
 struct IImageReader {
     virtual ~IImageReader() = default;
     virtual uint64_t Size() const = 0;
+    // Bytes per sector as presented to X-Ways. 512 for every UDIF-family
+    // container; an ASIF image carries its own block size.
+    virtual uint32_t SectorSize() const { return 512; }
     // Returns bytes transferred (short at end of image or on error, with `err`
     // set). With `checkSparse`, an all-zero range sets `*sparse` and returns
     // `len` without touching the buffer.

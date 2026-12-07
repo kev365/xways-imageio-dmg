@@ -1,16 +1,18 @@
-# xways-imageio-dmg — Apple DMG images in X-Ways Forensics
+# xways-imageio-dmg — Apple disk images in X-Ways Forensics
 
 `ImageIO_DMG.dll` is an **Image I/O API plugin** for X-Ways Forensics that
 lets you add Apple disk images (`.dmg`, UDIF) to a case like any other image:
 **Case Data → File → Add Image**, or drag-and-drop. X-Ways otherwise refuses
 compressed DMGs. The plugin turns the compressed container into a flat sector
 array; X-Ways then parses the GPT / Apple partition map and the HFS+ / APFS
-volumes inside exactly as it would for a raw image.
+volumes inside exactly as it would for a raw image. It reads sparse images,
+sparse bundles and the **ASIF** images macOS 26 introduced (`.asif`) the same
+way.
 
 It is the same mechanism the Evimetry AFF4 reader (`ImageIOAFF4.dll`) uses —
 an `Image*.dll` in the `x64\` folder, not an X-Tension.
 
-Status: **0.1.2-beta**. Requires X-Ways Forensics
+Status: **0.2.0-beta**. Requires X-Ways Forensics
 19.5 or later (the release that introduced the Image I/O API); tested
 against X-Ways Forensics 21.8 and 21.9 SR-2 on Windows 11 x64.
 
@@ -31,6 +33,7 @@ against X-Ways Forensics 21.8 and 21.9 SR-2 on Windows 11 x64.
 | **Segmented images** (`name.dmg` + `name.002.dmgpart` …) | | ✓ add the `.dmg`; the parts are found next to it |
 | **`.sparseimage`** (band-allocated read-write image) | | ✓ plain or encrypted; multi-block band index (> 1008 bands) verified on a 2.4 GB sample |
 | **`.sparsebundle`** (directory of band files) | | ✓ plain or encrypted; add the bundle's `Info.plist` as the image (see below) |
+| **ASIF** (`.asif`, Apple Sparse Image Format, macOS 26: `diskutil image create … --format ASIF`) | | ✓ header version 1; verified on a genuine macOS 26 image (see below) |
 | Encrypted images protected only by a certificate / keybag | | ✗ declined with a message |
 | Legacy encrypted images (`cdsaencr` v1, pre-10.5) | | ✗ declined with a message |
 | Encrypted *and* segmented in one image (each part its own `encrcdsa` container) | | ✓ one password, every part unlocked |
@@ -69,10 +72,102 @@ For all three, X-Ways is told whether the bytes look like a partitioned disk
 (GPT, MBR, Apple partition map) or a single volume (HFS+, APFS) by sniffing the
 first sectors, the same way it is for encrypted read-write images.
 
+## ASIF images (macOS 26)
+
+ASIF — Apple Sparse Image Format — is the sparse disk-image container macOS 26
+introduced for Disk Utility and virtual machines
+(`diskutil image create blank --format ASIF …`). X-Ways does not read it
+natively. Add the `.asif` file as an image; the plugin recognizes it by its
+`shdw` header, whatever the file is called.
+
+Apple has published no specification. The reader is written from the
+community specification at
+[huven/asif-format](https://github.com/huven/asif-format) (CC0) and covers
+header version 1: two directories (the one with the higher sequence number is
+the live one), tables of chunk-groups, and a two-bit-per-sector bitmap for
+partly written chunks. There is no compression. The disk is presented with the
+block size the image records and exactly the sector count in its header, which
+need not end on a chunk boundary.
+
+What an examiner should know:
+
+- **Unmapped means zeros, as on a Mac.** A sector the image marks as never
+  written or as unmapped (trimmed) reads as zeros, exactly as it does through
+  Apple's own disk-image stack — even where the container still holds the old
+  bytes. Those bytes are not part of the disk X-Ways sees. Whole chunks that
+  nothing refers to any more can linger in the file too; the evidence object's
+  description says how many chunks of the container the live mapping does not
+  reference. Such remnants stay in the `.asif` file itself, which can be
+  examined as an ordinary file.
+- **Nothing is guessed.** States the specification does not define — reserved
+  bits set in a chunk entry, a "no data" status that still carries a chunk
+  number, the invalid bitmap state, a bitmap or table that cannot be read —
+  are presented as zeros and reported like an undecodable DMG chunk (Messages
+  window, report file, log; see *Damaged images* below).
+- **Reports are exact, and they stay true.** Every sector range that was
+  zero-filled because it could not be read is reported once, whatever the
+  order and size of X-Ways' requests, and neighboring unreadable chunks are
+  reported as one range. A reported range then reads as zeros for the rest of
+  the session, even if the cause was a read error that has since passed, so
+  the report and what X-Ways shows cannot drift apart. Reopen the case to try
+  such a range again.
+- **The report is bounded, and never goes quiet.** A crafted image must not be
+  able to fill the examiner's disk or memory with reports, and no limit may
+  leave a zero-filled sector unrecorded. Two limits do that. After 100,000
+  itemized ranges for one image, further ranges are still zero-filled,
+  recorded and counted, but no longer listed one by one; the close-out
+  summary says how many. Past 1,000,000 separate ranges reporting becomes
+  coarser: a chunk with any unreadable sector is then presented as zeros in
+  full and reported as one range, after that a whole table of the image, and
+  as a last resort the whole disk. Each step is announced in the Messages
+  window and the report, and a widened range says that it was widened and
+  why. Only a badly corrupted or hostile image gets near either limit.
+- **Running out of memory is not damage.** A read that cannot be served
+  because memory ran out, or whose zero-filled range could not be recorded,
+  is failed and not answered with zeros. The data is fine and X-Ways asks
+  again after a failed read, so every zero X-Ways ever receives in place of
+  data is inside a recorded range. The Messages window says so the first time
+  it happens and the close-out lines count such reads. If a recorded range
+  could not be written to the report at that moment, the report file lists
+  every recorded range when the image is closed.
+- **Truncated images open, loudly.** A short final chunk is normal; Apple's
+  writer ends the file after the last written sector. When written sectors lie
+  past the end of the file — an incomplete copy or download — the image still
+  opens: what is there is readable, what is missing is zeros. The Messages
+  window says so at open, names the exact sector range on first read, and
+  gives a summary at close; the evidence object's description records
+  `INCOMPLETE: …`. One kind of damage is only found when it is read, because
+  finding it at open would mean reading every sector bitmap: written sectors
+  of a partly written chunk that lie past the end of the file.
+- **An older state is never shown quietly.** The format keeps two copies of
+  its directory and the one with the higher sequence number is current. If
+  one copy lies outside the file, or both claim the same sequence yet differ,
+  the plugin cannot tell which is current. It opens the image from the copy
+  it can read, records `CAUTION: …` in the description and warns in the
+  Messages window that the disk may be shown in an older state.
+- The image's **stable UUID**, from its metadata block, is recorded in the
+  description and the log.
+- Refused with a message: header versions other than 1, a non-zero
+  `total_segments` field (Apple's own reader rejects it too), and geometry
+  that contradicts itself.
+
+How far this has been verified: on one genuine macOS 26 image, a 1 GB APFS
+disk. The expanded disk has the same SHA-256 from this reader and from a
+separately written Python reader built on the same specification; the GPT header and
+partition-array CRC-32s and the APFS container superblock checksum inside it
+all match; and X-Ways 21.9 SR-2 mounts the APFS volume and lists its files.
+Everything that one image cannot show — several tables, several chunk-groups,
+4096-byte blocks, shuffled chunks, the second directory being the live one —
+is exercised by synthetic images from `tools/make_test_asif.py`. Those prove
+the reader against the specification, not against Apple's writer. An ASIF
+container inside an encrypted image has not been seen; the code path exists
+and says so with a warning if it is ever taken.
+
 ## Damaged images: what the plugin does and how you find out
 
 The evidence file is opened read-only and is **never written to**. When a
-chunk cannot be decoded (a corrupt compressed stream, a container read error),
+chunk cannot be decoded (a corrupt compressed stream, a container read error,
+an ASIF mapping that cannot be followed),
 the plugin does not fail the read — X-Ways treats a short read as a silent
 failure and simply carries on with an unrecognized volume, which tells the
 examiner nothing. Instead it **presents that chunk's sectors as zeros**, records
@@ -238,15 +333,23 @@ dmgtest extract image.dmg out.raw [--sector S --count N]
 dmgtest verify  image.dmg                       decode every chunk, check lengths
 dmgtest checksums image.dmg                     verify the CRC32s the image carries
 dmgtest bench   image.dmg [--bufsize N] [--random N]
+dmgtest probe   image.dmg [--reads N]           open as the plugin does, then a bounded set of reads
+dmgtest stress  image.dmg [--threads N]         N threads on one reader; bytes and reports must match one thread
 dmgtest decrypt image.dmg out.bin               dump the decrypted plaintext of an encrypted image
                                                 (all commands take --password <p> for encrypted images)
 ```
 
-Test images are large and carry their own licenses, so they are not committed
-here; `tools/make_test_dmg.py` and `tools/make_test_dmgs_macos.sh` build a
-corpus locally.
+For an ASIF image `map` prints the header, the geometry, both directories,
+what the mapping holds, whether the plugin would flag the image at open, and
+every chunk entry; `verify` reads every sector and lists what had to be
+zero-filled. `verify` and `extract` take `--scatter <seed>` to request the
+same bytes as unaligned pieces in random order.
 
-Two gates run before every release:
+Test images are large and carry their own licenses, so they are not committed
+here; `tools/make_test_dmg.py`, `tools/make_test_asif.py` and
+`tools/make_test_dmgs_macos.sh` build a corpus locally.
+
+Three gates run before every release:
 
 - A **regression pass** over the whole corpus. Each image is checked against
   its expected outcome: UDIF images must pass `checksums` and match a
@@ -257,7 +360,29 @@ Two gates run before every release:
   data fork, the sparse header, whole-file bytes, truncation points and
   length fields, then runs the harness on every mutant under a timeout. Any
   crash or hang is a failure. Latest run: **12,650 mutants, 0 crashes, 0
-  hangs**.
+  hangs**. For ASIF it aims at the header, extreme values in the size and
+  geometry fields, both directories, the chunk entries and the bitmaps, and
+  runs `dmgtest probe` on each mutant: **11,900 mutants, 0 crashes, 0 hangs**.
+- An **ASIF pass** that needs no corpus: it builds its own images with
+  `tools/make_test_asif.py` and checks each against the generator's stated
+  expectation. Eleven layouts across five geometries must extract to the seed
+  image exactly; nineteen planted faults, each on three geometries, must
+  zero-fill and report exactly the expected sector ranges, each once and
+  nothing else, and be called damaged at open exactly when they should be;
+  nine broken headers must be refused with a message. Every image is read
+  front to back, back to front, and as unaligned pieces of random size in
+  random order, and then by eighteen threads at once, which must see the same
+  bytes and produce the same reported ranges as a single thread. Reads of the
+  container are then made to fail on purpose (a data chunk, a sector bitmap,
+  a table; once or always) and the limits are lowered until reporting turns
+  coarse and itemizing stops; what the reader finally presents must still be
+  either the expected byte or a zero inside a reported range. Memory
+  allocations are made to fail, up to three in a row, at every point of a
+  read over a damaged chunk; with the retries X-Ways makes, the bytes
+  delivered must be exactly right and the reader's books must hold exactly
+  the real damage. The pass was itself tested with five deliberately broken
+  readers, and catches each. Currently 78 of 78, the genuine macOS 26 image
+  included.
 
 Oracles used so far:
 
@@ -267,6 +392,14 @@ Oracles used so far:
 - An **independent pure-Python extractor** written against the format notes
   rather than this code (standard-library zlib / bz2 / lzma plus a
   hand-written ADC decoder) produces the same SHA-256 on the same image.
+- **`tools/make_test_asif.py`** synthesizes ASIF containers from any raw
+  image: block and chunk size, how zero chunks are recorded, partly written
+  chunks whose unmapped sectors carry stale filler bytes (so a reader that
+  ignores the bitmap produces a different image), a file that ends after the
+  last written sector, shuffled chunk order, and either directory as the live
+  one. `--hostile` plants one fault at a time and writes down which sectors a
+  correct reader must zero-fill and report. Synthetic again: these prove the
+  reader against the specification, not against Apple's writer.
 - **`tools/make_test_dmg.py`** synthesizes UDIF files from any raw image with
   a chosen chunk type (`raw`, `zlib`, `bzip2`, `lzma`, `adc`, `lzfse`, or
   `mixed`), optional multi-partition layout and shuffled payload order. Every
@@ -311,6 +444,12 @@ LZMA (~27 MiB/s) are the slow decoders.
   segment file. The per-partition and master checksums still run.
 - X-Ways names a sparse bundle's evidence object after the file you added
   (`Info`), and the API offers no way to override that.
+- **ASIF** support rests on one genuine macOS 26 image plus synthetic ones.
+  Not yet seen from Apple's writer: images larger than one table (126 GiB at
+  the default geometry), block sizes other than 512, images grown or written
+  by a virtual machine, and encrypted ASIF. Bytes the container still holds
+  under unmapped sectors or in unreferenced chunks are not presented; the
+  description counts the unreferenced chunks, nothing extracts them yet.
 - Planned: a wider real-world corpus (other producers, other eras, other file
   systems inside the image), and the X-Ways read behaviors not yet observed
   (multi-threaded reads under a hashing refinement, `IIO_CHECK_FOR_SPARSE`).
@@ -327,6 +466,7 @@ IIO_Init  ->  inside a .sparsebundle?  ->  SparseBundleSource over bands\<hex>
           ->  encrcdsa header?  ->  password (env / store / Passwords.txt / dialog)
                                 ->  EncryptedSource: AES-CBC per 512-byte block, HMAC-SHA1 IVs
           ->  "sprs" header?    ->  SparseImageSource over the band index
+          ->  "shdw" header?    ->  AsifSource: live directory -> table -> chunk entry (-> sector bitmap)
           ->  read the 512-byte koly trailer  ->  segmented? gather name.NNN.dmgpart
           ->  XML plist (or resource fork)    ->  every blkx "mish" chunk table
           ->  one sorted, gap-filled chunk map
@@ -343,6 +483,7 @@ containers), `dmg_mish` (chunk tables), `dmg_blockmap` (flattening),
 `dmg_decoder` (per-type decode), `udif_source` (random access + cache),
 `encrypted_source` (encrcdsa header, CNG crypto, decrypting byte source),
 `sparse_source` (sparse image, sparse bundle, segmented data fork),
+`asif_source` (ASIF header, directories, tables, bitmaps),
 `dmg_open` (container detection + unlock, shared by DLL and harness),
 `password_dialog` + `.rc` (the prompt), `image_reader.h` / `byte_source.h`
 (the layer abstractions phase-2 sources plug into), `xways-imageio-dmg.cpp`
@@ -351,7 +492,8 @@ containers), `dmg_mish` (chunk tables), `dmg_blockmap` (flattening),
 ## Reporting a problem
 
 Open an issue with the `dmgtest map` output for the image (it prints the koly
-trailer, the partition list and the chunk-type histogram and contains no file
+trailer, the partition list and the chunk-type histogram — for ASIF the
+header, the directories and the chunk entries — and contains no file
 content), the plugin's version, and the X-Ways version. If the image is
 damaged, `dmgtest checksums` output helps too. Please do not attach evidence
 images or other confidential data.
